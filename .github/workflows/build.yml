@@ -1,0 +1,294 @@
+name: SesliBlok APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Dosyalari olustur
+        run: |
+          mkdir -p app/src/main/java/com/sesliblok
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.sesliblok'
+              compileSdk 34
+              defaultConfig { applicationId 'com.sesliblok'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries>
+              <application android:label="Sesli Blok" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Dinleyici" android:foregroundServiceType="microphone" android:exported="false"/>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/sesliblok/MainActivity.java <<'EOF'
+          package com.sesliblok;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.*;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private TextView yazi;
+              private final Runnable yenile = new Runnable() {
+                  public void run() { yazi.setText(Dinleyici.durum); h.postDelayed(this, 500); }
+              };
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setPadding(40, 80, 40, 40);
+                  Button basla = new Button(this), dur = new Button(this);
+                  basla.setText("Dinle");
+                  dur.setText("Durdur");
+                  yazi = new TextView(this);
+                  yazi.setTextSize(20);
+                  l.addView(basla); l.addView(dur); l.addView(yazi);
+                  setContentView(l);
+                  basla.setOnClickListener(v -> {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                          requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"}, 1);
+                      else startForegroundService(new Intent(this, Dinleyici.class));
+                  });
+                  dur.setOnClickListener(v -> stopService(new Intent(this, Dinleyici.class)));
+              }
+              @Override public void onRequestPermissionsResult(int c, String[] p, int[] r) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                      startForegroundService(new Intent(this, Dinleyici.class));
+              }
+              @Override protected void onResume() { super.onResume(); h.post(yenile); }
+              @Override protected void onPause() { super.onPause(); h.removeCallbacks(yenile); }
+          }
+          EOF
+          cat > app/src/main/java/com/sesliblok/Dinleyici.java <<'EOF'
+          package com.sesliblok;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.*;
+          import android.speech.*;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import java.util.regex.Pattern;
+          import org.json.*;
+
+          public class Dinleyici extends Service {
+              static volatile String durum = "Kapalı";
+
+              // {söylenen kelime, Minecraft blok kimlikleri}. Uzun isimler üstte olmalı.
+              static final String[][] BLOKLAR = {
+                  {"kırık taş", "cobblestone"}, {"kum taşı", "sandstone"}, {"çim bloğu", "grass_block"},
+                  {"elmas cevheri", "diamond_ore deepslate_diamond_ore"}, {"demir cevheri", "iron_ore deepslate_iron_ore"},
+                  {"altın cevheri", "gold_ore deepslate_gold_ore"}, {"kömür cevheri", "coal_ore deepslate_coal_ore"},
+                  {"meşe odunu", "oak_log"}, {"çim", "grass_block"}, {"toprak", "dirt"}, {"toprağ", "dirt"},
+                  {"taş", "stone"}, {"kum", "sand"}, {"çakıl", "gravel"}, {"su", "water flowing_water"},
+                  {"lav", "lava flowing_lava"}, {"cam", "glass"}, {"yaprak", "oak_leaves birch_leaves spruce_leaves"},
+                  {"yaprağ", "oak_leaves birch_leaves spruce_leaves"}, {"odun", "oak_log birch_log spruce_log"},
+                  {"kar", "snow snow_layer"}, {"buz", "ice packed_ice"}, {"obsidyen", "obsidian"},
+                  {"ana kaya", "bedrock"}, {"derin kayrak", "deepslate"}
+              };
+
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private final ExecutorService gonderici = Executors.newSingleThreadExecutor();
+              private final Map<String, List<String>> bekleyen = new ConcurrentHashMap<>();
+              private final Set<String> buCumlede = new HashSet<>();
+              private SpeechRecognizer tanir;
+              private ServerSocket sunucu;
+              private volatile Socket oyun;
+              private volatile boolean acik;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent i, int f, int id) {
+                  if (acik) return START_NOT_STICKY;
+                  acik = true;
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("d", "Dinleme", NotificationManager.IMPORTANCE_LOW));
+                  Notification n = new Notification.Builder(this, "d").setContentTitle("Sesli Blok dinliyor")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now).build();
+                  if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  else startForeground(1, n);
+                  durum = "Minecraft sohbetine yaz: /connect localhost:8765";
+                  new Thread(this::sunucuCalistir).start();
+                  tanir = SpeechRecognizer.createSpeechRecognizer(this);
+                  tanir.setRecognitionListener(new RecognitionListener() {
+                      public void onReadyForSpeech(Bundle b) {}
+                      public void onBeginningOfSpeech() {}
+                      public void onRmsChanged(float r) {}
+                      public void onBufferReceived(byte[] b) {}
+                      public void onEndOfSpeech() {}
+                      public void onEvent(int t, Bundle b) {}
+                      public void onPartialResults(Bundle b) { isle(b); }
+                      public void onResults(Bundle b) { isle(b); tekrar(); }
+                      public void onError(int e) {
+                          if (e != SpeechRecognizer.ERROR_NO_MATCH && e != SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                              durum = "Dinleme hatası: " + e;
+                          tekrar();
+                      }
+                  });
+                  dinle();
+                  return START_NOT_STICKY;
+              }
+
+              private void dinle() {
+                  if (!acik) return;
+                  buCumlede.clear();
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR");
+                  i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                  tanir.startListening(i);
+              }
+
+              private final Runnable yeniden = this::dinle;
+              private void tekrar() { h.removeCallbacks(yeniden); h.postDelayed(yeniden, 300); }
+
+              private void isle(Bundle b) {
+                  ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                  if (l == null || l.isEmpty()) return;
+                  String s = l.get(0).toLowerCase(new Locale("tr", "TR"));
+                  for (String[] blok : BLOKLAR) {
+                      Pattern p = Pattern.compile("(?<!\\p{L})" + blok[0] + "(lar|ler)?(ı|i|u|ü|yı|yi|yu|yü)?(?!\\p{L})");
+                      if (!p.matcher(s).find()) continue;
+                      s = p.matcher(s).replaceAll(" ");
+                      if (!buCumlede.add(blok[1])) continue;
+                      durum = "Duydum: " + blok[0];
+                      String kimlik = UUID.randomUUID().toString();
+                      bekleyen.put(kimlik, Arrays.asList(blok[1].split(" ")));
+                      gonderici.execute(() -> komut(kimlik, "querytarget @s"));
+                  }
+              }
+
+              private void komut(String kimlik, String satir) {
+                  try {
+                      JSONObject m = new JSONObject()
+                          .put("header", new JSONObject().put("version", 1).put("requestId", kimlik)
+                              .put("messagePurpose", "commandRequest").put("messageType", "commandRequest"))
+                          .put("body", new JSONObject().put("version", 1).put("commandLine", satir)
+                              .put("origin", new JSONObject().put("type", "player")));
+                      yaz(1, m.toString().getBytes(StandardCharsets.UTF_8));
+                  } catch (Exception e) { durum = "Gönderilemedi. Minecraft bağlı mı?"; }
+              }
+
+              private synchronized void yaz(int tur, byte[] veri) throws IOException {
+                  OutputStream o = oyun.getOutputStream();
+                  ByteArrayOutputStream c = new ByteArrayOutputStream();
+                  c.write(0x80 | tur);
+                  if (veri.length < 126) c.write(veri.length);
+                  else { c.write(126); c.write(veri.length >> 8); c.write(veri.length & 255); }
+                  c.write(veri);
+                  o.write(c.toByteArray());
+                  o.flush();
+              }
+
+              private void sunucuCalistir() {
+                  try {
+                      sunucu = new ServerSocket(8765);
+                      while (acik) {
+                          try (Socket s = sunucu.accept()) { baglanti(s); }
+                          catch (Exception e) { if (acik) durum = "Bağlantı koptu. Tekrar /connect yaz."; }
+                      }
+                  } catch (IOException e) { durum = "Sunucu açılamadı: " + e.getMessage(); }
+              }
+
+              private void baglanti(Socket s) throws Exception {
+                  DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+                  String anahtar = null, satir;
+                  while ((satir = in.readLine()) != null && !satir.isEmpty())
+                      if (satir.toLowerCase(Locale.ROOT).startsWith("sec-websocket-key:"))
+                          anahtar = satir.substring(satir.indexOf(':') + 1).trim();
+                  if (anahtar == null) return;
+                  String kabul = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1")
+                          .digest((anahtar + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.UTF_8)));
+                  s.getOutputStream().write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                          + "Connection: Upgrade\r\nSec-WebSocket-Accept: " + kabul + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                  oyun = s;
+                  durum = "Minecraft bağlandı! Blok adı söyle.";
+                  ByteArrayOutputStream mesaj = new ByteArrayOutputStream();
+                  while (acik) {
+                      int b0 = in.readUnsignedByte(), b1 = in.readUnsignedByte();
+                      long boy = b1 & 127;
+                      if (boy == 126) boy = in.readUnsignedShort();
+                      else if (boy == 127) boy = in.readLong();
+                      byte[] maske = new byte[4];
+                      if ((b1 & 128) != 0) in.readFully(maske);
+                      byte[] veri = new byte[(int) boy];
+                      in.readFully(veri);
+                      for (int k = 0; k < veri.length; k++) veri[k] ^= maske[k % 4];
+                      int tur = b0 & 15;
+                      if (tur == 8) return;
+                      if (tur == 9) { yaz(10, veri); continue; }
+                      if (tur == 10) continue;
+                      mesaj.write(veri);
+                      if ((b0 & 128) == 0) continue;
+                      cevap(mesaj.toString("UTF-8"));
+                      mesaj.reset();
+                  }
+              }
+
+              private void cevap(String metin) {
+                  try {
+                      JSONObject m = new JSONObject(metin);
+                      List<String> bloklar = bekleyen.remove(m.getJSONObject("header").optString("requestId"));
+                      if (bloklar == null) return;
+                      JSONObject yer = new JSONArray(m.getJSONObject("body").getString("details"))
+                              .getJSONObject(0).getJSONObject("position");
+                      int x = (int) Math.floor(yer.getDouble("x") / 16) * 16;
+                      int z = (int) Math.floor(yer.getDouble("z") / 16) * 16;
+                      gonderici.execute(() -> {
+                          for (String blok : bloklar)
+                              for (int y = -64; y < 320; y += 16) {
+                                  komut(UUID.randomUUID().toString(), "fill " + x + " " + y + " " + z + " "
+                                          + (x + 15) + " " + (y + 15) + " " + (z + 15) + " air replace " + blok);
+                                  SystemClock.sleep(30);
+                              }
+                      });
+                  } catch (JSONException e) { durum = "Konum alınamadı. Hileler açık mı?"; }
+              }
+
+              @Override public void onDestroy() {
+                  acik = false;
+                  durum = "Kapalı";
+                  h.removeCallbacks(yeniden);
+                  if (tanir != null) tanir.destroy();
+                  try { if (oyun != null) oyun.close(); if (sunucu != null) sunucu.close(); } catch (IOException e) {}
+                  gonderici.shutdownNow();
+              }
+          }
+          EOF
+      - name: APK derle
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SesliBlok-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
